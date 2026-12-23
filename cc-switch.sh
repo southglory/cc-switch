@@ -93,15 +93,24 @@ cc_run() {
 # --- management ------------------------------------------------------------
 
 _cc_valid_alias() { printf '%s' "$1" | grep -qE '^[a-zA-Z][a-zA-Z0-9_-]*$'; }
+# Profile names end up in generated shell functions — same rule as aliases.
+_cc_valid_name() { _cc_valid_alias "$1"; }
 
 # print "alias<TAB>name" for every profile that has an alias
 _cc_alias_pairs() {
   _cc_registry_ensure || return 1
   _cc_py - "$CC_FILE" <<'PY'
-import json, sys
+import json, re, sys
+ok = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
 d = json.load(open(sys.argv[1]))
 for n, p in d.get("profiles", {}).items():
-    if p.get("alias"): print("%s\t%s" % (p["alias"], n))
+    a = p.get("alias")
+    if not a:
+        continue
+    if ok.fullmatch(str(a)) and ok.fullmatch(str(n)):   # the registry may be hand-edited or synced: never trust it as code
+        print("%s\t%s" % (a, n))
+    else:
+        sys.stderr.write("cc-switch: skipping unsafe profile/alias %r/%r in registry\n" % (n, a))
 PY
 }
 
@@ -115,18 +124,21 @@ _cc_new() {
     esac
   done
   [ -n "$name" ] || { echo "usage: cc-switch new <name> [dir] [--alias <short>]" >&2; return 1; }
+  _cc_valid_name "$name" || { echo "cc-switch: invalid profile name '$name' (use letters/digits/_/-, starting with a letter)" >&2; return 1; }
   if [ -n "$alias" ] && ! _cc_valid_alias "$alias"; then
     echo "cc-switch: invalid alias '$alias' (use letters/digits/_/-, starting with a letter)" >&2; return 1
   fi
   _cc_registry_ensure || return 1
-  _cc_py - "$CC_FILE" "$name" "$dir" "$alias" "$HOME" <<'PY' || return 1
+  _cc_py - "$CC_FILE" "$name" "$dir" "$alias" "$HOME" "$PWD" <<'PY' || return 1
 import json, sys, os
-path, name, dir_, alias, home = sys.argv[1:6]
+path, name, dir_, alias, home, cwd = sys.argv[1:7]
 d = json.load(open(path)); profs = d.setdefault("profiles", {})
 if name in profs: sys.stderr.write("cc-switch: profile '%s' already exists.\n" % name); sys.exit(1)
 if alias and any(p.get("alias") == alias for p in profs.values()):
     sys.stderr.write("cc-switch: alias '%s' is already in use.\n" % alias); sys.exit(1)
 if not dir_: dir_ = "~/.claude-%s" % name
+if not (dir_.startswith("~/") or os.path.isabs(dir_)):
+    dir_ = os.path.normpath(os.path.join(cwd, dir_))   # store absolute: a later --purge must not depend on its cwd
 profs[name] = {"dir": dir_, "alias": alias or None, "desc": ""}
 json.dump(d, open(path, "w"), indent=2)
 real = os.path.join(home, dir_[2:]) if dir_.startswith("~/") else dir_
@@ -153,7 +165,15 @@ PY
 )" || return 1
   printf '\xe2\x9c\x94 Unregistered profile "%s".\n' "$name"
   dir="${dir/#\~/$HOME}"
-  if [ -n "$purge" ] && [ -n "$dir" ] && [ -d "$dir" ]; then rm -rf "$dir"; echo "  Deleted $dir"; fi
+  if [ -n "$purge" ] && [ -n "$dir" ] && [ -d "$dir" ]; then
+    local real home_real; real="$(cd "$dir" 2>/dev/null && pwd -P)"; home_real="$(cd "$HOME" && pwd -P)"
+    case "$dir" in /*) ;; *) real="";; esac                       # old relative entries are cwd-dependent: refuse
+    if [ -z "$real" ] || [ "$real" = "/" ] || [ "$real" = "$home_real" ] || [ "$real" = "$home_real/.claude" ]; then
+      echo "cc-switch: not deleting '$dir' (relative, /, \$HOME or ~/.claude) — remove it by hand if you really mean it." >&2
+    else
+      rm -rf -- "$real"; echo "  Deleted $real"
+    fi
+  fi
   _cc_load_aliases
 }
 
@@ -216,7 +236,8 @@ _cc_load_aliases() {
   local alias name
   while IFS="$(printf '\t')" read -r alias name; do
     [ -n "$alias" ] || continue
-    eval "${alias}() { cc_run '${name}' \"\$@\"; }"
+    _cc_valid_alias "$alias" && _cc_valid_name "$name" || continue   # checked again here: eval only ever sees [A-Za-z0-9_-]
+    eval "${alias}() { cc_run $(printf '%q' "$name") \"\$@\"; }"
   done <<EOF
 $(_cc_alias_pairs)
 EOF
@@ -236,9 +257,27 @@ _cc_gitignore_local() {
 
 # Run Claude Code with a PROJECT-LOCAL config dir ($PWD/.cc-local), isolated per
 # directory. Not a registered profile — never in `cc-switch list`.
+# The folder becomes CLAUDE_CONFIG_DIR (hooks, apiKeyHelper, env, trust), so a .cc-local
+# that cc-switch did not create — e.g. one committed to a cloned repo — is never used
+# unless you say so with --adopt. A .cc-local tracked by git is always refused.
+CC_LOCAL_MARK=".cc-switch-local"
 cc_local() {
-  local dir="$PWD/.cc-local"
-  [ -d "$dir" ] || mkdir -p "$dir"
+  local dir="$PWD/.cc-local" adopt=""
+  if [ "${1-}" = "--adopt" ]; then adopt=1; shift; fi
+  if command -v git >/dev/null 2>&1 && [ -n "$(git -C "$PWD" ls-files -- .cc-local 2>/dev/null)" ]; then
+    echo "cc-switch: ./.cc-local is tracked by git — refusing to use it as your Claude config (it may come from someone else)." >&2
+    return 1
+  fi
+  if [ -d "$dir" ] && [ ! -f "$dir/$CC_LOCAL_MARK" ]; then
+    if [ -z "$adopt" ] || [ -L "$dir" ] || [ ! -O "$dir" ]; then
+      echo "cc-switch: ./.cc-local was not created by cc-switch. Check its settings.json/hooks, then run: cclocal --adopt" >&2
+      return 1
+    fi
+  fi
+  if [ ! -d "$dir" ]; then (umask 077; mkdir -p "$dir") || return 1; fi
+  chmod 700 "$dir" 2>/dev/null || true
+  [ -f "$dir/$CC_LOCAL_MARK" ] || : > "$dir/$CC_LOCAL_MARK"
+  [ -f "$dir/.gitignore" ] || printf '*\n' > "$dir/.gitignore"      # keeps credentials out even if the parent rule is missing
   _cc_gitignore_local "$PWD"
   if [ -z "$(_cc_account_email "$dir")" ]; then
     printf '\033[33m\xe2\x84\xb9  Local account in ./.cc-local is not logged in yet \xe2\x80\x94 run /login inside Claude.\033[0m\n' >&2
@@ -269,6 +308,7 @@ cc-switch — multi-account launcher for Claude Code (Linux/macOS)
   cc-switch unalias <short>           drop a shortcut
   cc-switch run <name> [args]         launch under a profile
   cc-switch local [args]              launch a PROJECT-LOCAL account ($PWD/.cc-local)
+  cc-switch local --adopt [args]      trust an existing ./.cc-local not made by cc-switch
 
 Shortcuts are generated from the registry, e.g.  ccp  ccw  ccx <name>
 Project-local (current dir only, not a saved profile):  cclocal
