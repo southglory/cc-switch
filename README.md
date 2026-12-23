@@ -53,8 +53,15 @@ One line — no clone needed (the script downloads what it needs):
 **macOS / Linux** (bash · zsh; needs `curl` + `python3`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/southglory/cc-switch/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/southglory/cc-switch/v0.3.1/install.sh | bash
 ```
+
+The installer is fetched from a release tag, and it downloads `cc-switch.sh` from
+that same tag. It refuses to install unless the file's SHA-256 matches the hash
+pinned in the installer, so a moved tag or a tampered mirror stops the install
+before anything is sourced into your shell. Want to check the installer itself
+first? Download it, then compare its hash with the one in the release notes:
+`curl -fsSLO …/v0.3.1/install.sh && sha256sum install.sh`.
 
 **Windows** (PowerShell 7+):
 
@@ -63,8 +70,9 @@ irm https://raw.githubusercontent.com/southglory/cc-switch/main/Install.ps1 | ie
 ```
 
 Open a new terminal afterward. It copies the launcher to `~/.cc-switch/` (POSIX)
-or your module path (Windows) and wires it into your shell profile. Re-run the
-same line to update. Prefer to read the code first? `curl … | less` — it's a
+or your module path (Windows) and wires it into your shell profile. To update,
+run the line for the newer tag. (The Windows installer still follows `main` and
+is not pinned yet.) Prefer to read the code first? `curl … | less` — it's a
 small public script.
 
 <details><summary>From a clone (contributors / offline)</summary>
